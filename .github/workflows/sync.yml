@@ -1,7 +1,6 @@
 name: TimeTree Sync
 
 on:
-  on:
   workflow_dispatch:
   schedule:
     - cron: "17 * * * *"
