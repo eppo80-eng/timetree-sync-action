@@ -5,7 +5,6 @@ class Config:
     TIMETREE_EMAIL = os.getenv("TIMETREE_EMAIL")
     TIMETREE_PASSWORD = os.getenv("TIMETREE_PASSWORD")
     TIMETREE_CALENDAR_CODE = os.getenv("TIMETREE_CALENDAR_CODE")
-    GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
     GOOGLE_CALENDAR_ID = os.getenv("GOOGLE_CALENDAR_ID")
 
     @classmethod
@@ -14,7 +13,6 @@ class Config:
             "TIMETREE_EMAIL": cls.TIMETREE_EMAIL,
             "TIMETREE_PASSWORD": cls.TIMETREE_PASSWORD,
             "TIMETREE_CALENDAR_CODE": cls.TIMETREE_CALENDAR_CODE,
-            "GOOGLE_SERVICE_ACCOUNT_JSON": cls.GOOGLE_SERVICE_ACCOUNT_JSON,
             "GOOGLE_CALENDAR_ID": cls.GOOGLE_CALENDAR_ID,
         }
         missing = [key for key, value in required.items() if not value]
