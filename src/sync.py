@@ -5,36 +5,20 @@ from models import Event
 from timetree import TimeTree
 
 
+CALENDARS = {
+    "NL-DE": "dv13NcihpFKP",
+    "Personal": "ZkCUTs4bLC9Y",
+    "Family": "Na6P8NjMPhBA",
+}
+
+# Enable only after verifying all three calendars.
+ENABLE_DELETIONS = False
+
+
 def _private_properties(google_event: dict) -> dict:
-    return google_event.get("extendedProperties", {}).get("private", {})
-
-
-def _is_managed_google_event(
-    google_event: dict,
-    calendar_code: str,
-) -> bool:
-    """Return True only for events owned by this TimeTree sync.
-
-    Events created by older versions are also accepted when they contain a
-    timetree_id but do not yet have the newer ownership markers.
-    """
-    props = _private_properties(google_event)
-
-    timetree_id = props.get("timetree_id")
-    if not timetree_id:
-        return False
-
-    sync_source = props.get("sync_source")
-    source_calendar_code = props.get("timetree_calendar_code")
-
-    # Backward compatibility for events created by older versions.
-    if sync_source is None and source_calendar_code is None:
-        return True
-
-    return (
-        sync_source == Event.SYNC_SOURCE
-        and source_calendar_code == calendar_code
-    )
+    return google_event.get(
+        "extendedProperties", {}
+    ).get("private", {})
 
 
 def sync():
@@ -45,16 +29,35 @@ def sync():
         Config.TIMETREE_PASSWORD,
     )
 
-    calendar = client.get_calendar(
-        Config.TIMETREE_CALENDAR_CODE,
-    )
+    source_events = {}
 
-    logger.info("Selected TimeTree calendar")
+    # Fetch all calendars before changing Google Calendar.
+    for calendar_name, calendar_code in CALENDARS.items():
 
-    raw_events = client.get_events(calendar)
-    events = [Event.from_timetree(raw) for raw in raw_events]
+        logger.info(
+            "Reading TimeTree calendar: %s",
+            calendar_name,
+        )
 
-    timetree_ids = {event.id for event in events}
+        calendar = client.get_calendar(calendar_code)
+
+        raw_events = client.get_events(calendar)
+
+        events = {
+            event.id: event
+            for event in (
+                Event.from_timetree(raw)
+                for raw in raw_events
+            )
+        }
+
+        source_events[calendar_code] = events
+
+        logger.info(
+            "Calendar %s: %d events",
+            calendar_name,
+            len(events),
+        )
 
     google = GoogleCalendarClient()
 
@@ -64,106 +67,161 @@ def sync():
         Config.GOOGLE_CALENDAR_ID,
     )
 
-    # Keep all Google copies for each TimeTree ID.
-    # This lets us clean up duplicates left by older versions
-    # or interrupted sync runs.
-    google_event_map: dict[str, list[dict]] = {}
+    google_event_map = {}
+    legacy_event_map = {}
 
     for google_event in google_events:
-        if not _is_managed_google_event(
-            google_event,
-            Config.TIMETREE_CALENDAR_CODE,
-        ):
-            # Native Google Calendar events and events managed by
-            # another calendar/workflow are intentionally ignored.
+
+        props = _private_properties(google_event)
+
+        timetree_id = props.get("timetree_id")
+
+        if not timetree_id:
             continue
 
-        timetree_id = _private_properties(
-            google_event
-        )["timetree_id"]
+        sync_source = props.get("sync_source")
+        calendar_code = props.get(
+            "timetree_calendar_code"
+        )
 
-        google_event_map.setdefault(
-            timetree_id,
-            [],
-        ).append(google_event)
+        if (
+            sync_source == Event.SYNC_SOURCE
+            and calendar_code in source_events
+        ):
+            key = (calendar_code, timetree_id)
+
+            google_event_map.setdefault(
+                key, []
+            ).append(google_event)
+
+        elif (
+            sync_source is None
+            and calendar_code is None
+        ):
+            legacy_event_map.setdefault(
+                timetree_id, []
+            ).append(google_event)
 
     created_count = 0
     updated_count = 0
     deleted_count = 0
     skipped_count = 0
 
-    for event in events:
-        matches = google_event_map.get(event.id, [])
+    for calendar_name, calendar_code in CALENDARS.items():
 
-        if not matches:
-            google.create_event(
-                Config.GOOGLE_CALENDAR_ID,
-                event.to_google(
-                    Config.TIMETREE_CALENDAR_CODE
-                ),
-            )
+        events = source_events[calendar_code]
 
-            created_count += 1
-            continue
-
-        # Keep one canonical Google event for this TimeTree event.
-        google_event = matches[0]
-        props = _private_properties(google_event)
-
-        needs_marker_migration = (
-            props.get("sync_source") != Event.SYNC_SOURCE
-            or props.get("timetree_calendar_code")
-            != Config.TIMETREE_CALENDAR_CODE
+        logger.info(
+            "Synchronizing calendar: %s",
+            calendar_name,
         )
 
-        if (
-            needs_marker_migration
-            or not event.equals_google(
-                google_event,
-                Config.TIMETREE_CALENDAR_CODE,
-            )
-        ):
-            google.update_event(
-                Config.GOOGLE_CALENDAR_ID,
-                google_event["id"],
-                event.to_google(
-                    Config.TIMETREE_CALENDAR_CODE
-                ),
-            )
+        for event_id, event in events.items():
 
-            updated_count += 1
+            key = (calendar_code, event_id)
 
-        else:
-            skipped_count += 1
+            matches = google_event_map.get(key, [])
 
-        # Remove duplicate Google copies carrying
-        # the same TimeTree ID.
-        for duplicate in matches[1:]:
-            google.delete_event(
-                Config.GOOGLE_CALENDAR_ID,
-                duplicate["id"],
-            )
+            # Migrate old events only when their source
+            # can be identified unambiguously.
+            if not matches and event_id in legacy_event_map:
 
-            deleted_count += 1
+                owners = [
+                    code
+                    for code, items in source_events.items()
+                    if event_id in items
+                ]
 
-    # Delete Google events owned by this sync when
-    # the source TimeTree event no longer exists.
-    # Native Google Calendar events are never included
-    # in google_event_map, so they are left untouched.
-    for timetree_id, matches in google_event_map.items():
-        if timetree_id in timetree_ids:
-            continue
+                if owners == [calendar_code]:
+                    matches = legacy_event_map.pop(
+                        event_id
+                    )
 
-        for google_event in matches:
-            google.delete_event(
-                Config.GOOGLE_CALENDAR_ID,
-                google_event["id"],
+            if not matches:
+
+                google.create_event(
+                    Config.GOOGLE_CALENDAR_ID,
+                    event.to_google(calendar_code),
+                )
+
+                created_count += 1
+                continue
+
+            google_event = matches[0]
+            props = _private_properties(google_event)
+
+            needs_marker_migration = (
+                props.get("sync_source")
+                != Event.SYNC_SOURCE
+                or props.get("timetree_calendar_code")
+                != calendar_code
             )
 
-            deleted_count += 1
+            if (
+                needs_marker_migration
+                or not event.equals_google(
+                    google_event,
+                    calendar_code,
+                )
+            ):
+
+                google.update_event(
+                    Config.GOOGLE_CALENDAR_ID,
+                    google_event["id"],
+                    event.to_google(calendar_code),
+                )
+
+                updated_count += 1
+
+            else:
+                skipped_count += 1
+
+            if ENABLE_DELETIONS:
+
+                for duplicate in matches[1:]:
+
+                    google.delete_event(
+                        Config.GOOGLE_CALENDAR_ID,
+                        duplicate["id"],
+                    )
+
+                    deleted_count += 1
+
+    # Delete only events belonging to a known source
+    # calendar, never native Google Calendar events.
+    if ENABLE_DELETIONS:
+
+        for key, matches in google_event_map.items():
+
+            calendar_code, event_id = key
+
+            if event_id in source_events[calendar_code]:
+                continue
+
+            # Safety check against an empty source.
+            if not source_events[calendar_code]:
+                logger.warning(
+                    "Empty source calendar; deletion skipped"
+                )
+                continue
+
+            for google_event in matches:
+
+                google.delete_event(
+                    Config.GOOGLE_CALENDAR_ID,
+                    google_event["id"],
+                )
+
+                deleted_count += 1
+
+    else:
+        logger.info(
+            "Safety mode: deletions disabled"
+        )
 
     logger.info(
-        "Sync complete: created=%d updated=%d deleted=%d skipped=%d",
+        "Sync complete: created=%d updated=%d "
+        "deleted=%d skipped=%d",
         created_count,
         updated_count,
         deleted_count,
