@@ -1,4 +1,3 @@
-
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, time
 from typing import ClassVar
@@ -73,7 +72,103 @@ class Event:
 
         return rules
 
+    @staticmethod
+    def _normalize_recurrences(rules):
+        normalized = set()
+
+        for rule in rules or []:
+
+            rule = rule.strip()
+
+            if ":" not in rule:
+                normalized.add(rule)
+                continue
+
+            header, value = rule.split(":", 1)
+
+            header_parts = header.split(";")
+            kind = header_parts[0].upper()
+
+            header = ";".join(
+                [kind] + sorted(header_parts[1:])
+            )
+
+            if kind in ("RRULE", "EXRULE"):
+
+                parts = []
+
+                for part in value.split(";"):
+
+                    if "=" not in part:
+                        parts.append(part)
+                        continue
+
+                    key, val = part.split("=", 1)
+                    key = key.upper()
+                    val = val.upper()
+
+                    if key == "INTERVAL" and val == "1":
+                        continue
+
+                    if key == "WKST" and val == "MO":
+                        continue
+
+                    if "," in val:
+                        val = ",".join(
+                            sorted(val.split(","))
+                        )
+
+                    parts.append(f"{key}={val}")
+
+                normalized.add(
+                    header + ":" + ";".join(sorted(parts))
+                )
+
+            elif kind in ("EXDATE", "RDATE"):
+
+                for date in value.split(","):
+                    normalized.add(
+                        header + ":" + date.strip()
+                    )
+
+            else:
+                normalized.add(rule)
+
+        return normalized
+
+    @staticmethod
+    def _normalize_datetime(value):
+
+        if not value:
+            return None
+
+        if "date" in value:
+            return ("date", value["date"])
+
+        if "dateTime" in value:
+
+            dt = datetime.fromisoformat(
+                value["dateTime"].replace("Z", "+00:00")
+            )
+
+            if dt.tzinfo is None:
+
+                tz = value.get("timeZone")
+
+                if not tz:
+                    return ("raw", value["dateTime"])
+
+                dt = dt.replace(tzinfo=ZoneInfo(tz))
+
+            return (
+                "datetime",
+                dt.astimezone(timezone.utc).isoformat(),
+            )
+
+        return None
+
     def to_google(self, calendar_code: str) -> dict:
+
         event = {
             "summary": self.title,
             "extendedProperties": {
@@ -86,17 +181,22 @@ class Event:
         }
 
         if self.all_day:
+
             event["start"] = {
                 "date": self.start.strftime("%Y-%m-%d"),
             }
+
             event["end"] = {
                 "date": self.end.strftime("%Y-%m-%d"),
             }
+
         else:
+
             event["start"] = {
                 "dateTime": self.start.isoformat(),
                 "timeZone": str(self.start.tzinfo),
             }
+
             event["end"] = {
                 "dateTime": self.end.isoformat(),
                 "timeZone": str(self.end.tzinfo),
@@ -121,12 +221,45 @@ class Event:
 
         google = self.to_google(calendar_code)
 
+        same_times = (
+            self._normalize_datetime(google.get("start"))
+            == self._normalize_datetime(
+                google_event.get("start")
+            )
+            and self._normalize_datetime(google.get("end"))
+            == self._normalize_datetime(
+                google_event.get("end")
+            )
+        )
+
+        same_timezones = True
+
+        if not self.all_day:
+
+            same_timezones = (
+                google["start"].get("timeZone")
+                == google_event.get("start", {}).get("timeZone")
+                and google["end"].get("timeZone")
+                == google_event.get("end", {}).get("timeZone")
+            )
+
+        same_recurrences = (
+            self._normalize_recurrences(
+                google.get("recurrence")
+            )
+            == self._normalize_recurrences(
+                google_event.get("recurrence")
+            )
+        )
+
         return (
-            google.get("summary") == google_event.get("summary")
-            and google.get("location") == google_event.get("location")
-            and google.get("description") == google_event.get("description")
-            and google.get("start") == google_event.get("start")
-            and google.get("end") == google_event.get("end")
-            and sorted(google.get("recurrence") or [])
-            == sorted(google_event.get("recurrence") or [])
+            google.get("summary")
+            == google_event.get("summary")
+            and (google.get("location") or "")
+            == (google_event.get("location") or "")
+            and (google.get("description") or "")
+            == (google_event.get("description") or "")
+            and same_times
+            and same_timezones
+            and same_recurrences
         )
