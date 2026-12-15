@@ -1,3 +1,4 @@
+
 from typing import ClassVar
 
 import google.auth
@@ -42,14 +43,21 @@ class GoogleCalendarClient:
                 self._service.events()
                 .list(
                     calendarId=calendar_id,
-                    singleEvents=True,
+                    singleEvents=False,
+                    showDeleted=False,
                     maxResults=2500,
                     pageToken=page_token,
                 )
                 .execute()
             )
 
-            events.extend(response.get("items", []))
+            events.extend(
+                event
+                for event in response.get("items", [])
+                if not event.get("recurringEventId")
+                and event.get("status") != "cancelled"
+            )
+
             page_token = response.get("nextPageToken")
 
             if not page_token:
