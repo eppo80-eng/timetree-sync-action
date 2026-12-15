@@ -1,3 +1,4 @@
+
 from config import Config
 from gcalendar import GoogleCalendarClient
 from logger import logger
@@ -5,14 +6,9 @@ from models import Event
 from timetree import TimeTree
 
 
-CALENDARS = {
-    "NL-DE": "dv13NcihpFKP",
-    "Personal": "ZkCUTs4bLC9Y",
-    "Family": "Na6P8NjMPhBA",
-}
-
-# Enable only after verifying all three calendars.
+# Keep deletions disabled until all calendars are verified.
 ENABLE_DELETIONS = False
+EXPECTED_CALENDAR_COUNT = 3
 
 
 def _private_properties(google_event: dict) -> dict:
@@ -29,10 +25,33 @@ def sync():
         Config.TIMETREE_PASSWORD,
     )
 
-    source_events = {}
+    calendars = client.get_calendars()
 
-    # Fetch all calendars before changing Google Calendar.
-    for calendar_name, calendar_code in CALENDARS.items():
+    logger.info(
+        "Found %d active TimeTree calendars",
+        len(calendars),
+    )
+
+    if len(calendars) != EXPECTED_CALENDAR_COUNT:
+        raise RuntimeError(
+            "Unexpected number of TimeTree calendars. "
+            "Sync stopped for safety."
+        )
+
+    source_events = {}
+    calendar_names = {}
+
+    for metadata in calendars:
+
+        calendar_code = metadata["alias_code"]
+
+        calendar_name = (
+            metadata.get("name")
+            or metadata.get("title")
+            or calendar_code
+        )
+
+        calendar_names[calendar_code] = calendar_name
 
         logger.info(
             "Reading TimeTree calendar: %s",
@@ -59,6 +78,11 @@ def sync():
             len(events),
         )
 
+    logger.info(
+        "Total TimeTree events: %d",
+        sum(len(events) for events in source_events.values()),
+    )
+
     google = GoogleCalendarClient()
 
     logger.info("Connected to Google Calendar")
@@ -80,6 +104,7 @@ def sync():
             continue
 
         sync_source = props.get("sync_source")
+
         calendar_code = props.get(
             "timetree_calendar_code"
         )
@@ -107,9 +132,9 @@ def sync():
     deleted_count = 0
     skipped_count = 0
 
-    for calendar_name, calendar_code in CALENDARS.items():
+    for calendar_code, events in source_events.items():
 
-        events = source_events[calendar_code]
+        calendar_name = calendar_names[calendar_code]
 
         logger.info(
             "Synchronizing calendar: %s",
@@ -122,8 +147,6 @@ def sync():
 
             matches = google_event_map.get(key, [])
 
-            # Migrate old events only when their source
-            # can be identified unambiguously.
             if not matches and event_id in legacy_event_map:
 
                 owners = [
@@ -187,8 +210,6 @@ def sync():
 
                     deleted_count += 1
 
-    # Delete only events belonging to a known source
-    # calendar, never native Google Calendar events.
     if ENABLE_DELETIONS:
 
         for key, matches in google_event_map.items():
@@ -198,7 +219,6 @@ def sync():
             if event_id in source_events[calendar_code]:
                 continue
 
-            # Safety check against an empty source.
             if not source_events[calendar_code]:
                 logger.warning(
                     "Empty source calendar; deletion skipped"
